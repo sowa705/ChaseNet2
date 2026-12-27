@@ -1,52 +1,27 @@
-using System.IO;
 using System.Net;
-using System.Security.Cryptography;
-using ChaseNet2.Serialization;
-using Org.BouncyCastle.Crypto;
 using ProtoBuf;
 
 namespace ChaseNet2.Transport
 {
+    /// <summary>
+    /// A peer to connect to directly, without a ticket: somebody both peers trust (a tracker) gave each of them the same
+    /// session key.
+    /// </summary>
     [ProtoContract]
     public class ConnectionTarget
     {
-        public AsymmetricKeyParameter? PublicKey
-        {
-            get
-            {
-                if (_publicKey == null)
-                {
-                    if (_publicKeyBytes.Length <= 1)
-                    {
-                        return null;
-                    }
-
-                    _publicKey = CryptoHelper.DeserializePublicKey(_publicKeyBytes);
-                }
-                return _publicKey;
-            }
-            set
-            {
-                _publicKey = value;
-                if (_publicKey != null)
-                {
-                    _publicKeyBytes = CryptoHelper.SerializePublicKey(_publicKey);
-                }
-                else
-                {
-                    _publicKeyBytes = new[] { (byte)0 };
-                }
-            }
-        }
-
         [ProtoMember(1)]
         public ulong ConnectionId { get; set; }
+
         [ProtoMember(2)]
-        public IPEndPoint EndPoint { get; set; }
+        public IPEndPoint EndPoint { get; set; } = null!;
 
+        /// <summary>32 random bytes only these two peers get.</summary>
         [ProtoMember(3)]
-        private byte[]? _publicKeyBytes;
+        public byte[] SessionKey { get; set; } = null!;
 
-        private AsymmetricKeyParameter? _publicKey;
+        /// <summary>True for exactly one of the two peers; it decides which key each direction uses.</summary>
+        [ProtoMember(4)]
+        public bool IsInitiator { get; set; }
     }
 }

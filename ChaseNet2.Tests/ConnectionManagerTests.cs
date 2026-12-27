@@ -29,14 +29,13 @@ public class ConnectionManagerTests
         // Linux clamps socket buffers to 208 KB by default; test with that size everywhere so Windows catches burst-loss regressions too.
         // Port 0: the OS picks a free port, so parallel test runs cannot collide.
         var first = new ConnectionManager(new TransportSettings { ReceiveBufferSize = 212992 }, 0);
-        int port = first.LocalEndPoint!.Port;
-        first.Settings.AcceptNewConnections = true;
+        first.Settings.TicketKey = TicketKey.Generate();
         var second = new ConnectionManager(new TransportSettings { ReceiveBufferSize = 212992 });
 
         first.Serializer.RegisterType(typeof(DummyMessage));
         second.Serializer.RegisterType(typeof(DummyMessage));
 
-        var connection = second.CreateConnection(IPEndPoint.Parse($"127.0.0.1:{port}"));
+        var connection = Helpers.Join(second, first);
         await Helpers.UpdateUntil(() => connection.State == ConnectionState.Connected && first.Connections.Count == 1, first, second);
 
         return (first, second, connection);
@@ -117,7 +116,6 @@ public class ConnectionManagerTests
         const int totalSeconds = 5; // pings go out every 2 s, so this covers two full ping/pong exchanges
         int totalIterations = updatesPerSecond * totalSeconds;
 
-        // The accepting side stays in Started until its first Pong arrives (pings go out every 2 s)
         Assert.True(await Helpers.UpdateUntil(
             () => connFromFirst.State == ConnectionState.Connected && connFromSecond.State == ConnectionState.Connected,
             TimeSpan.FromSeconds(6), first, second));

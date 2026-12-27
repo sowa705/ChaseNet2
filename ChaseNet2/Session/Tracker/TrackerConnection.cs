@@ -29,13 +29,13 @@ namespace ChaseNet2.Session
 
                     foreach (var con in SessionTracker.Connections)
                     {
+                        var pairId = SessionTracker.PairId(con.Connection, Connection);
                         sessionUpdate.Peers.Add(new ConnectionTarget()
                         {
-                            // we compute a somewhat unique id for each connection
-                            // this is used to identify the connection on the other side and must be the same for both peers
-                            ConnectionId = con.Connection.ConnectionId ^ Connection.ConnectionId,
+                            ConnectionId = pairId,
                             EndPoint = con.Connection.RemoteEndpoint,
-                            PublicKey = con.Connection.PeerPublicKey
+                            SessionKey = SessionTracker.PairKey(pairId),
+                            IsInitiator = Connection.ConnectionId < con.Connection.ConnectionId
                         });
                     }
 

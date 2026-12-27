@@ -13,6 +13,7 @@ namespace ChaseNet2.Transport
         private long _bytesSent;
         private long _bytesReceived;
         private long _droppedReceivedMessages;
+        private long _rejectedPackets;
         private long _averageUpdateTimeTicks;
         private int _connectionCount;
         private float _averagePing;
@@ -23,6 +24,11 @@ namespace ChaseNet2.Transport
         public long PacketsReceived => Interlocked.Read(ref _packetsReceived);
         public long BytesSent => Interlocked.Read(ref _bytesSent);
         public long BytesReceived => Interlocked.Read(ref _bytesReceived);
+
+        /// <summary>
+        /// Packets discarded because they were forged, damaged or repeated, or asked to join without a valid ticket.
+        /// </summary>
+        public long RejectedPackets => Interlocked.Read(ref _rejectedPackets);
 
         /// <summary>
         /// Unreliable messages discarded because the queue for the dispatching thread was full.
@@ -73,6 +79,8 @@ namespace ChaseNet2.Transport
             Interlocked.Increment(ref _packetsReceived);
             Interlocked.Add(ref _bytesReceived, bytes);
         }
+
+        internal void AddRejectedPacket() => Interlocked.Increment(ref _rejectedPackets);
 
         internal void AddDroppedReceivedMessage()
         {

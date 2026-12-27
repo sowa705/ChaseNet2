@@ -45,9 +45,8 @@ public class FileTransfer
     PrepareTrackerHostAndClient()
     {
         // create tracker
-        var trackerPort = Random.Shared.Next(10000, 20000);
-        
-        var trackerCM = new ConnectionManager(trackerPort);
+        var trackerCM = new ConnectionManager(0);
+        trackerCM.Settings.TicketKey = TicketKey.Generate();
         var tracker = new SessionTracker();
         tracker.SessionName = "TrackerSession";
         trackerCM.AttachHandler(tracker);
@@ -55,7 +54,7 @@ public class FileTransfer
         // create file host
         var hostCM = new ConnectionManager();
         RegisterTypes(hostCM);
-        var hostTrackerConnection = hostCM.CreateConnection(IPEndPoint.Parse("127.0.0.1:" + trackerPort));
+        var hostTrackerConnection = Helpers.Join(hostCM, trackerCM);
         var hostSession = new SessionClient("TrackerSession", hostCM, hostTrackerConnection);
         hostSession.Connect();
         var host = new FileHost(_testFile);
@@ -64,7 +63,7 @@ public class FileTransfer
         // create file client
         var clientCM = new ConnectionManager();
         RegisterTypes(clientCM);
-        var clientTrackerConnection = clientCM.CreateConnection(IPEndPoint.Parse("127.0.0.1:" + trackerPort));
+        var clientTrackerConnection = Helpers.Join(clientCM, trackerCM);
         var clientSession = new SessionClient("TrackerSession", clientCM, clientTrackerConnection);
         clientSession.Connect();
         var client = new FileClient();

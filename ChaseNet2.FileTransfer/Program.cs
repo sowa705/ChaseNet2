@@ -16,14 +16,13 @@ public class Program
     static SessionClient Client;
     public static async Task Main(string[] args)
     {
+        // <tracker address:port> <invitation from the tracker> Host <file> | Client
         InitLogger();
-        await InitNetwork(args[0]);
+        await InitNetwork(args[0], args[1]);
 
-        Console.WriteLine("Starting with args:" + string.Join(" ", args));
-
-        if (args[1] == "Host")
+        if (args[2] == "Host")
         {
-            FileHost host = new FileHost(args[2]);
+            FileHost host = new FileHost(args[3]);
 
             Manager.AttachHandler(host);
 
@@ -34,7 +33,7 @@ public class Program
             }
         }
 
-        if (args[1] == "Client")
+        if (args[2] == "Client")
         {
             FileClient client = new FileClient();
             Manager.AttachHandler(client);
@@ -64,13 +63,14 @@ public class Program
             }
         }
     }
-    private static async Task InitNetwork(string trackerEP)
+    private static async Task InitNetwork(string trackerEP, string invitation)
     {
         Manager = new ConnectionManager();
         await Manager.Update();
 
-        // hehe
-        var trackerConnection = Manager.CreateConnection(IPEndPoint.Parse(trackerEP));
+        var parts = invitation.Split('.');
+        var trackerConnection = Manager.CreateConnection(IPEndPoint.Parse(trackerEP),
+            new ConnectionGrant(Convert.FromBase64String(parts[0]), Convert.FromBase64String(parts[1])));
 
         Client = new SessionClient("TrackerSession", Manager, trackerConnection);
 

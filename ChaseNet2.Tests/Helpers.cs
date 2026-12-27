@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using ChaseNet2.Transport;
 
 namespace ChaseNet2.Tests;
@@ -6,6 +7,12 @@ namespace ChaseNet2.Tests;
 public class Helpers
 {
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Issues itself a ticket for a server that runs in the same test, and joins it.
+    /// </summary>
+    public static Connection Join(ConnectionManager client, ConnectionManager server, string player = "player") =>
+        client.CreateConnection(new IPEndPoint(IPAddress.Loopback, server.LocalEndPoint!.Port), server.Settings.TicketKey!.Issue(player, TimeSpan.FromMinutes(1)));
 
     /// <summary>
     /// Run a few update cycles asynchronously

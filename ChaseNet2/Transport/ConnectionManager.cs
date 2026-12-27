@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.Immutable;
@@ -6,20 +7,17 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
-using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using ChaseNet2.Extensions;
 using ChaseNet2.Serialization;
-using ChaseNet2.Transport.Messages;
-using Org.BouncyCastle.Crypto;
 using Serilog;
 
 namespace ChaseNet2.Transport
 {
     /// <summary>
-    /// Owns the UDP socket and all connections.
+    /// Owns the socket and all connections.
     /// <para>
     /// Two ways to run it, sharing one core:
     /// <list type="bullet">
@@ -39,14 +37,13 @@ namespace ChaseNet2.Transport
     /// </summary>
     public class ConnectionManager : IDisposable
     {
-        internal const ulong ConnectionRequestId = 0xADDDDDDDD;
-        internal const ulong ConnectionResponseId = 0xBDDDDDDDD;
         private const int MaxPacketsPerReceiveBatch = 64;
         private const int MaxPacketsPerPump = 1024;
 
-        private readonly AsymmetricCipherKeyPair _keyPair;
-        public AsymmetricKeyParameter PublicKey { get => _keyPair.Public; }
-        private readonly UdpClient _client;
+        // a lost goodbye leaves the peer waiting for its pong timeout, and nobody is left to repeat it
+        private const int GoodbyeCopies = 3;
+
+        private readonly IPacketSocket _socket;
 
         private readonly object _connectionsLock = new object();
         private volatile ImmutableList<Connection> _connections = ImmutableList<Connection>.Empty;
@@ -75,12 +72,19 @@ namespace ChaseNet2.Transport
         public event Action<Connection>? ConnectionAttached;
 
         /// <summary>
-        /// Raised on the dispatching thread after <see cref="RemoveConnection"/>.
+        /// Raised on the dispatching thread after a connection left <see cref="Connections"/>;
+        /// <see cref="Connection.CloseReason"/> says why.
         /// </summary>
         public event Action<Connection>? ConnectionRemoved;
 
         // --- network thread state ---
         private readonly ConcurrentQueue<Connection> _closingConnections = new ConcurrentQueue<Connection>();
+        /// <summary>For how long a hello without a ticket works only once.</summary>
+        private static readonly TimeSpan OpenHelloMemory = TimeSpan.FromMinutes(1);
+        // connection IDs of the tickets that let somebody in, until the ticket expires; also those of recent hellos without one
+        private readonly Dictionary<ulong, DateTimeOffset> _usedTickets = new Dictionary<ulong, DateTimeOffset>();
+        // by session key and side; a key may come back as long as this manager lives
+        private readonly ConcurrentDictionary<(ulong, bool), PacketNumbers> _peerNumbers = new ConcurrentDictionary<(ulong, bool), PacketNumbers>();
         private readonly Stopwatch _statisticsStopwatch = Stopwatch.StartNew();
         private long _lastSentBytes;
         private long _lastReceivedBytes;
@@ -99,33 +103,28 @@ namespace ChaseNet2.Transport
         private readonly object _dispatchGate = new object();
         private bool _queueFullWarned;
 
+        /// <summary>Sends and receives over UDP.</summary>
+        /// <param name="port">The port to listen on; 0 lets the system choose one, and null opens one on the first send.</param>
         public ConnectionManager(int? port = null) : this(new TransportSettings(), port)
         {
         }
 
+        /// <inheritdoc cref="ConnectionManager(int?)"/>
         public ConnectionManager(TransportSettings settings, int? port = null)
+            : this(settings, new UdpPacketSocket(port, settings.ReceiveBufferSize))
+        {
+        }
+
+        /// <summary>Reaches only the managers of the same <see cref="InProcessNetwork"/> and opens no socket.</summary>
+        public ConnectionManager(TransportSettings settings, InProcessNetwork network)
+            : this(settings, network.Open(settings.ReceiveBufferSize))
+        {
+        }
+
+        private ConnectionManager(TransportSettings settings, IPacketSocket socket)
         {
             Settings = settings;
-
-            _keyPair = CryptoHelper.GenerateKeyPair();
-
-            _client = port == null ? new UdpClient() : new UdpClient(port.Value);
-            _client.Client.ReceiveBufferSize = Settings.ReceiveBufferSize;
-
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            {
-                // Without this, an ICMP "port unreachable" from a peer that went away makes the next Receive throw
-                // and keeps the socket readable, which would spin the network thread.
-                const int SIO_UDP_CONNRESET = -1744830452;
-                try
-                {
-                    _client.Client.IOControl(SIO_UDP_CONNRESET, new byte[] { 0, 0, 0, 0 }, null);
-                }
-                catch (Exception e)
-                {
-                    Log.Logger.Debug("Could not disable UDP connection reset reporting ({e})", e.Message);
-                }
-            }
+            _socket = socket;
 
             Statistics = new NetworkStatistics();
             Serializer = new SerializationManager();
@@ -133,9 +132,9 @@ namespace ChaseNet2.Transport
         }
 
         /// <summary>
-        /// The local UDP endpoint the manager listens on.
+        /// The endpoint the manager listens on. Null over UDP while no port is open.
         /// </summary>
-        public IPEndPoint? LocalEndPoint => _client.Client.LocalEndPoint as IPEndPoint;
+        public IPEndPoint? LocalEndPoint => _socket.LocalEndPoint;
 
         /// <summary>
         /// True while the dedicated network thread runs (see <see cref="Start"/>).
@@ -152,66 +151,104 @@ namespace ChaseNet2.Transport
         }
 
         /// <summary>
-        /// Add a connection to a peer whose public key is known (for example from a tracker). Callable from any thread.
+        /// Add a connection to a peer that was given the same session key (for example by a tracker). Callable from any thread.
         /// Handlers' <see cref="ConnectionHandler.OnManagerConnect"/> and <see cref="ConnectionAttached"/> run on the
         /// next dispatch; the returned task completes immediately.
         /// </summary>
         public Task<Connection> AttachConnectionAsync(ConnectionTarget target)
         {
             ThrowIfDisposed();
-            var c = new Connection(this, target);
-            AddConnection(c);
-            EnqueueDispatchEvent(DispatchKind.ConnectionAttached, c);
+            var c = Connection.ToPeer(this, target);
+            AddConnection(c, announce: true);
             return Task.FromResult(c);
         }
 
         /// <summary>
-        /// Remove a connection. Callable from any thread. It disappears from <see cref="Connections"/> immediately,
-        /// its undelivered reliable messages fail, and handlers are notified on the next dispatch.
+        /// The packet numbers used with a peer's key so far. The first one comes from the clock, for a key that was used
+        /// before this manager was there.
+        /// </summary>
+        internal PacketNumbers NumbersForPeer(ConnectionTarget target) =>
+            _peerNumbers.GetOrAdd((SessionKey.ConnectionId(target.SessionKey), target.IsInitiator),
+                _ => new PacketNumbers((ulong)(DateTime.UtcNow.Ticks / TimeSpan.TicksPerMicrosecond)));
+
+        /// <summary>
+        /// Close a connection. Callable from any thread. It disappears from <see cref="Connections"/> immediately,
+        /// its undelivered reliable messages fail, the peer is told, and handlers are notified on the next dispatch.
         /// </summary>
         public void RemoveConnection(ulong connectionId)
         {
-            Connection? removed;
-            lock (_connectionsLock)
+            if (_connections.Find(c => c.ConnectionId == connectionId) is { } connection)
             {
-                removed = _connections.Find(c => c.ConnectionId == connectionId);
-                if (removed == null)
-                {
-                    return;
-                }
-                _connections = _connections.Remove(removed);
-                Statistics.ConnectionCount = _connections.Count;
+                Close(connection, CloseReason.ClosedHere);
             }
-
-            removed.MarkClosed();
-            // the rest of its state belongs to the network thread
-            _closingConnections.Enqueue(removed);
-            EnqueueDispatchEvent(DispatchKind.ConnectionRemoved, removed);
         }
 
         /// <summary>
-        /// Open a connection to a listening peer. Callable from any thread; the request is sent by the network thread.
+        /// Any thread: the one way a connection ends.
         /// </summary>
-        public Connection CreateConnection(IPEndPoint endPoint)
+        internal void Close(Connection connection, CloseReason reason)
+        {
+            lock (_connectionsLock)
+            {
+                if (!_connections.Contains(connection))
+                {
+                    return;
+                }
+                _connections = _connections.Remove(connection);
+                Statistics.ConnectionCount = _connections.Count;
+            }
+
+            connection.MarkClosed(reason);
+            // the rest of its state belongs to the network thread
+            _closingConnections.Enqueue(connection);
+            EnqueueDispatchEvent(DispatchKind.ConnectionRemoved, connection);
+        }
+
+        /// <summary>
+        /// Join the server at <paramref name="endPoint"/> with a ticket issued for it. Callable from any thread; the
+        /// network thread does the rest. When it fails the connection closes with a <see cref="Connection.CloseReason"/>.
+        /// </summary>
+        public Connection CreateConnection(IPEndPoint endPoint, ConnectionGrant grant)
         {
             ThrowIfDisposed();
-            var bytes = new byte[8];
-            RandomNumberGenerator.Fill(bytes);
-            var id = BitConverter.ToUInt64(bytes, 0);
-
-            var c = new Connection(this, new ConnectionTarget() { EndPoint = endPoint, PublicKey = null, ConnectionId = id });
-            c.RequestConnect();
+            var c = Connection.ToServer(this, endPoint, grant);
             AddConnection(c);
 
-            Log.Logger.Information("Created connection to {0} with id {1}", endPoint, id);
+            Log.Logger.Information("Created connection to {0} with id {1}", endPoint, c.ConnectionId);
 
             return c;
         }
 
-        private void AddConnection(Connection c)
+        /// <summary>
+        /// Join a server that lets in clients without a ticket (<see cref="TransportSettings.AllowUnauthenticated"/>). The
+        /// connection is encrypted, but nobody proves who they are. A server that does not allow it does not answer.
+        /// Callable from any thread.
+        /// </summary>
+        public Connection CreateConnection(IPEndPoint endPoint)
+        {
+            ThrowIfDisposed();
+            var c = Connection.ToOpenServer(this, endPoint);
+            AddConnection(c);
+
+            Log.Logger.Information("Created connection to {0} with id {1}, without a ticket", endPoint, c.ConnectionId);
+
+            return c;
+        }
+
+        /// <param name="announce">Handlers learn about it, before any of its messages and before its removal.</param>
+        private void AddConnection(Connection c, bool announce = false)
         {
             lock (_connectionsLock)
             {
+                if (_connections.Exists(x => x.ConnectionId == c.ConnectionId))
+                {
+                    // packets find their connection by the ID, so the second one would never get any
+                    throw new InvalidOperationException($"There is a connection with the ID {c.ConnectionId} already; a grant is for one connection");
+                }
+                if (announce)
+                {
+                    EnqueueDispatchEvent(DispatchKind.ConnectionAttached, c);
+                }
                 _connections = _connections.Add(c);
                 Statistics.ConnectionCount = _connections.Count;
             }
@@ -356,10 +393,10 @@ namespace ChaseNet2.Transport
                     if (remaining > TimeSpan.Zero)
                     {
                         var micro = (int)Math.Min(remaining.TotalMicroseconds, 50_000);
-                        if (micro > 0 && _client.Client.Poll(micro, SelectMode.SelectRead))
+                        if (micro > 0 && _socket.WaitForPacket(micro))
                         {
                             // bounded, so a steady inflow cannot starve the tick that sends acks; the loop comes
-                            // straight back here (Poll returns at once) while the tick is not due
+                            // straight back here (it returns at once) while the tick is not due
                             ReceiveAvailable(readAtLeastOne: true, MaxPacketsPerReceiveBatch);
                         }
                     }
@@ -541,6 +578,12 @@ namespace ChaseNet2.Transport
         {
             lock (_dispatchLock)
             {
+                if (connection.IsRemovalQueued)
+                {
+                    // another thread closed it while the network thread was reading this packet
+                    return;
+                }
+
                 bool sequenced = message.Type.HasFlag(MessageType.Sequenced);
                 if (sequenced && _pendingSequenced.TryGetValue((connection, message.ChannelID), out var pending))
                 {
@@ -573,6 +616,7 @@ namespace ChaseNet2.Transport
         {
             lock (_dispatchLock)
             {
+                connection.IsRemovalQueued |= kind == DispatchKind.ConnectionRemoved;
                 _dispatchQueue.Add(new DispatchItem(kind, connection, null));
             }
         }
@@ -585,10 +629,7 @@ namespace ChaseNet2.Transport
         {
             var stopwatch = Stopwatch.StartNew();
 
-            while (_closingConnections.TryDequeue(out var closing))
-            {
-                closing.FailOutstandingMessages();
-            }
+            ShutDownClosedConnections();
 
             // bounded so connection updates (acks, resends, sends) always run, even under a flood
             ReceiveAvailable(readAtLeastOne: false, MaxPacketsPerPump);
@@ -625,222 +666,172 @@ namespace ChaseNet2.Transport
                 Statistics.BitsReceivedPerSecond = (float)((received - _lastReceivedBytes) * 8 / statisticsElapsed);
                 _lastSentBytes = sent;
                 _lastReceivedBytes = received;
+
+                var time = DateTimeOffset.UtcNow;
+                _usedTickets.RemoveAll((_, expiresAt) => expiresAt < time);
             }
 
             return stopwatch.Elapsed;
         }
 
+        private void ShutDownClosedConnections()
+        {
+            while (_closingConnections.TryDequeue(out var closing))
+            {
+                closing.ShutDown(GoodbyeCopies);
+            }
+        }
+
         private void ReceiveAvailable(bool readAtLeastOne, int maxPackets)
         {
-            // readAtLeastOne: Poll reported the socket readable, which can also mean an empty datagram or a pending
-            // error with Available == 0; one Receive consumes it so the next Poll does not return immediately again.
-            for (int received = 0; received < maxPackets && (readAtLeastOne || _client.Available > 0); received++)
+            // readAtLeastOne: the socket reported it is readable, which can also mean an empty datagram or a pending
+            // error with nothing available; one Receive consumes it so the next wait does not return immediately again.
+            for (int received = 0; received < maxPackets && (readAtLeastOne || _socket.HasPacket); received++)
             {
                 readAtLeastOne = false;
 
-                var remoteEP = new IPEndPoint(IPAddress.Any, 0);
-                byte[] data;
-                try
+                if (_socket.Receive(out var sender) is { } packet)
                 {
-                    data = _client.Receive(ref remoteEP);
+                    ProcessIncomingPacket(packet, sender);
                 }
-                catch (SocketException e)
-                {
-                    Log.Logger.Debug("Error receiving packet: {0}", e.Message);
-                    continue;
-                }
-
-                ProcessIncomingPacket(data, remoteEP);
             }
         }
 
-        private void ProcessIncomingPacket(byte[] data, IPEndPoint remoteEP)
+        private void ProcessIncomingPacket(byte[] packet, IPEndPoint sender)
         {
-            if (data.Length < 8)
+            if (packet.Length < PacketCipher.HeaderSize)
             {
                 return;
             }
 
-            var targetConnection = BitConverter.ToUInt64(data, 0);
-
-            Statistics.AddReceivedPacket(data.Length);
-
-            using var ms = new MemoryStream(data, 8, data.Length - 8); // skip first 8 bytes
-
-            if (targetConnection == ConnectionRequestId)
-            {
-                HandleConnectionRequest(ms, remoteEP);
-                return;
-            }
-            if (targetConnection == ConnectionResponseId)
-            {
-                HandleConnectionResponse(ms, remoteEP);
-                return;
-            }
-
-            var c = _connections.Find(x => x.ConnectionId == targetConnection);
-            if (c is null)
-            {
-                return;
-            }
-            try
-            {
-                c.ReadInputStream(ms);
-            }
-            catch (Exception e)
-            {
-                Log.Logger.Error(e, "Error processing packet from {EndPoint} for connection {ConnectionId}", remoteEP, targetConnection);
-            }
-        }
-
-        private void HandleConnectionRequest(MemoryStream ms, IPEndPoint remoteEP)
-        {
-            Log.Logger.Information("Received connection request from {EndPoint}", remoteEP);
-
-            if (!Settings.AcceptNewConnections)
-            {
-                Log.Logger.Warning("Received connection request from {EndPoint} but new connections are not accepted", remoteEP);
-                return;
-            }
+            Statistics.AddReceivedPacket(packet.Length);
 
             try
             {
-                var request = Serializer.Deserialize<ConnectionRequest>(new BinaryReader(ms));
-                if (request == null)
+                if (packet[0] == (byte)PacketType.Hello)
                 {
+                    HandleHello(packet, sender);
+                    return;
+                }
+                if (packet[0] == (byte)PacketType.OpenHello)
+                {
+                    HandleOpenHello(packet, sender);
                     return;
                 }
 
-                var existing = _connections.Find(x => x.ConnectionId == request.ConnectionId);
-                if (existing != null)
+                var connectionId = BinaryPrimitives.ReadUInt64LittleEndian(packet.AsSpan(1));
+                var connection = _connections.Find(x => x.ConnectionId == connectionId);
+                if (connection != null && !connection.HandlePacket(packet, sender))
                 {
-                    if (existing.RemoteEndpoint.Equals(remoteEP))
-                    {
-                        // our response was lost and the peer retried
-                        existing.SendConnectionResponse();
-                    }
-                    else
-                    {
-                        Log.Logger.Warning("Connection with id {0} already exists, rejecting connection request", request.ConnectionId);
-                    }
-                    return;
+                    Statistics.AddRejectedPacket();
+                    Log.Logger.Debug("Rejected a packet from {EndPoint} for connection {ConnectionId}", sender, connectionId);
                 }
-
-                if (_connections.Count >= Settings.MaximumConnections)
-                {
-                    Log.Logger.Warning("Rejecting connection request from {EndPoint}: connection limit reached", remoteEP);
-                    return;
-                }
-
-                var connection = new Connection(this, new ConnectionTarget()
-                {
-                    EndPoint = remoteEP,
-                    PublicKey = request.PublicKey,
-                    ConnectionId = request.ConnectionId
-                });
-                AddConnection(connection);
-                // handlers learn about it before any of its messages are dispatched
-                EnqueueDispatchEvent(DispatchKind.ConnectionAttached, connection);
-
-                connection.SendConnectionResponse();
-
-                Log.Logger.Information("Attached a new connection from {EndPoint} with id {ConnectionId}", remoteEP, request.ConnectionId);
             }
             catch (Exception e)
             {
-                Log.Logger.Error("Error processing connection request: {0}", e);
+                Log.Logger.Error(e, "Error processing packet from {EndPoint}", sender);
             }
         }
 
-        private void HandleConnectionResponse(MemoryStream ms, IPEndPoint remoteEP)
+        private void HandleHello(byte[] packet, IPEndPoint sender)
         {
-            Log.Logger.Information("Received connection response from {EndPoint}", remoteEP);
-            try
+            // Nothing is answered to somebody without a valid ticket: they learn nothing, and cannot aim an answer at others.
+            if (Settings.TicketKey is not { } key || !Handshake.TryReadHello(packet, key, out var ticket, out var salt))
             {
-                var response = Serializer.Deserialize<ConnectionResponse>(new BinaryReader(ms));
-                var connection = response == null ? null : _connections.Find(x => x.ConnectionId == response.ConnectionId);
-                if (connection == null)
-                {
-                    Log.Logger.Warning("Received a connection response from {EndPoint} for an unknown connection", remoteEP);
-                    return;
-                }
-                if (!response!.Accepted)
-                {
-                    Log.Logger.Warning("Connection request was rejected by {EndPoint} :(", remoteEP);
-                    connection.SetState(ConnectionState.Disabled);
-                    return;
-                }
-                if (connection.PeerPublicKey == null)
-                {
-                    connection.SetPeerPublicKey(response.PublicKey);
-                }
-                connection.SetState(ConnectionState.Connected);
-                Log.Logger.Information("Connection {ConnectionID} established with {EndPoint}", response.ConnectionId, remoteEP);
+                Statistics.AddRejectedPacket();
+                Log.Logger.Debug("Rejected a hello without a valid ticket from {EndPoint}", sender);
+                return;
             }
-            catch (Exception e)
+
+            var id = SessionKey.ConnectionId(ticket.SessionKey);
+            var existing = _connections.Find(x => x.ConnectionId == id);
+            if (existing != null && existing.IsRepeatedHello(salt))
             {
-                Log.Logger.Error("Error processing connection response: {0}", e);
+                // our answer was lost and the peer retried
+                existing.SendWelcome(sender);
+                return;
             }
+
+            var refusal =
+                ticket.ExpiresAt < DateTimeOffset.UtcNow ? CloseReason.TicketExpired :
+                existing != null || _usedTickets.ContainsKey(id) ? CloseReason.TicketUsed :
+                _connections.Count >= Settings.MaximumConnections ? CloseReason.ServerFull :
+                CloseReason.None;
+            if (refusal != CloseReason.None)
+            {
+                Log.Logger.Warning("Refused a connection from {EndPoint}: {Reason}", sender, refusal);
+                SendPacket(Handshake.CreateRefusal(ticket.SessionKey, salt, refusal), sender);
+                return;
+            }
+
+            _usedTickets.Add(id, ticket.ExpiresAt);
+            Welcome(Connection.FromClient(this, sender, ticket, salt));
         }
 
-        #endregion
-
-        #region Crypto and sending
-
-        public byte[] ComputeSharedSecretKey(AsymmetricKeyParameter remotePublicKey, ulong connectionID)
+        private void HandleOpenHello(byte[] packet, IPEndPoint sender)
         {
-            byte[] sharedSecret = CryptoHelper.GenerateDHKey(_keyPair.Private, remotePublicKey);
+            if (!Settings.AllowUnauthenticated || !OpenHandshake.IsHello(packet))
+            {
+                Statistics.AddRejectedPacket();
+                Log.Logger.Debug("Rejected a hello without a ticket from {EndPoint}", sender);
+                return;
+            }
 
-            // add connection id to shared secret
-            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            sha.AppendData(sharedSecret);
-            sha.AppendData(BitConverter.GetBytes(connectionID));
-            return sha.GetHashAndReset();
+            var id = OpenHandshake.ConnectionId(packet);
+            var salt = OpenHandshake.SaltOf(packet);
+            var existing = _connections.Find(x => x.ConnectionId == id);
+            if (existing != null && existing.IsRepeatedHello(salt))
+            {
+                existing.SendWelcome(sender);
+                return;
+            }
+            // a late copy from a client that has already left
+            if (existing != null || _usedTickets.ContainsKey(id))
+            {
+                Statistics.AddRejectedPacket();
+                return;
+            }
+
+            var refusal = _connections.Count >= Settings.MaximumConnections ? CloseReason.ServerFull : CloseReason.None;
+            if (!OpenHandshake.TryAnswer(packet, refusal, out var sessionKey, out var answer))
+            {
+                Statistics.AddRejectedPacket();
+                return;
+            }
+            if (refusal != CloseReason.None)
+            {
+                Log.Logger.Warning("Refused a connection from {EndPoint}: {Reason}", sender, refusal);
+                SendPacket(answer, sender);
+                return;
+            }
+
+            _usedTickets.Add(id, DateTimeOffset.UtcNow + OpenHelloMemory);
+            Welcome(Connection.FromOpenClient(this, sender, id, sessionKey, salt, answer));
         }
 
-        public Aes CreateAes(byte[] key, byte[] iv)
+        private void Welcome(Connection connection)
         {
-            var aes = Aes.Create();
-            aes.Key = key;
-            aes.IV = iv;
-            aes.Mode = CipherMode.CBC;
-            aes.Padding = PaddingMode.PKCS7;
-            return aes;
-        }
+            AddConnection(connection, announce: true);
+            connection.SendWelcome(connection.RemoteEndpoint);
 
-        public byte[] GenerateInitializationVector()
-        {
-            var iv = new byte[16];
-            RandomNumberGenerator.Fill(iv);
-            return iv;
+            Log.Logger.Information("Accepted a connection from {EndPoint} with id {ConnectionId}", connection.RemoteEndpoint, connection.ConnectionId);
         }
 
         /// <summary>
         /// Network thread: send one datagram.
         /// </summary>
-        internal void SendPacket(byte[] array, IPEndPoint remoteEndpoint, ulong connectionId)
+        internal void SendPacket(byte[] packet, IPEndPoint receiver)
         {
-            var data = new byte[array.Length + 8];
-            BitConverter.GetBytes(connectionId).CopyTo(data, 0);
-            array.CopyTo(data, 8);
-
             if (Settings.SimulatedPacketLoss <= 0 || Random.Shared.NextDouble() >= Settings.SimulatedPacketLoss)
             {
-                try
-                {
-                    _client.Send(data, data.Length, remoteEndpoint);
-                }
-                catch (SocketException e)
-                {
-                    Log.Logger.Warning("Failed to send packet to {EndPoint}: {Error}", remoteEndpoint, e.Message);
-                }
+                _socket.Send(packet, receiver);
             }
             else
             {
-                Log.Logger.Debug("Dropping packet to {EndPoint}", remoteEndpoint);
+                Log.Logger.Debug("Dropping packet to {EndPoint}", receiver);
             }
 
-            Statistics.AddSentPacket(data.Length);
+            Statistics.AddSentPacket(packet.Length);
         }
 
         #endregion
@@ -854,7 +845,8 @@ namespace ChaseNet2.Transport
         }
 
         /// <summary>
-        /// Stop the network thread, close the socket and fail every undelivered reliable message.
+        /// Tell every peer goodbye, stop the network thread, close the socket and fail every undelivered reliable message.
+        /// Handlers learn about the closed connections when <see cref="Dispatch"/> is called once more.
         /// </summary>
         public void Dispose()
         {
@@ -869,17 +861,14 @@ namespace ChaseNet2.Transport
 
             _legacyDispatchLoop?.Cancel();
             Stop();
-            _client.Dispose();
 
             // the network thread is gone (unless Dispose was called from it), so its state can be touched here
-            while (_closingConnections.TryDequeue(out var closing))
-            {
-                closing.FailOutstandingMessages();
-            }
             foreach (var connection in _connections)
             {
-                connection.FailOutstandingMessages();
+                Close(connection, CloseReason.ClosedHere);
             }
+            ShutDownClosedConnections();
+            _socket.Dispose();
 
             GC.SuppressFinalize(this);
         }

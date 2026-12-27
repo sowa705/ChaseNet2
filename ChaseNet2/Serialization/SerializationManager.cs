@@ -7,7 +7,6 @@ using System.Security.Cryptography;
 using System.Text;
 using ChaseNet2.Session.Messages;
 using ChaseNet2.Transport.Messages;
-using Org.BouncyCastle.Crypto;
 using ProtoBuf;
 using ProtoBuf.Meta;
 
@@ -89,8 +88,6 @@ namespace ChaseNet2.Serialization
 
         public void RegisterChaseNetTypes()
         {
-            RegisterType(typeof(ConnectionRequest));
-            RegisterType(typeof(ConnectionResponse));
             RegisterType(typeof(Ack));
             RegisterType(typeof(Ping));
             RegisterType(typeof(Pong));
@@ -100,7 +97,6 @@ namespace ChaseNet2.Serialization
             RegisterType(typeof(JoinSessionResponse));
             RegisterType(typeof(SessionUpdate));
 
-            RegisterSurrogate<AsymmetricKeyParameter, AsymmetricKeyParameterSurrogate>();
             RegisterSurrogate<IPEndPoint, IPEndPointSurrogate>();
         }
 
