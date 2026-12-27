@@ -70,9 +70,14 @@ namespace ChaseNet2.Transport
         private readonly HashSet<ulong> _receivedMessageIds = new HashSet<ulong>();
         private readonly Queue<ulong> _receivedMessageIdOrder = new Queue<ulong>();
         private readonly Random _rng = new Random();
-        private readonly PacketCipher _cipher;
-        private readonly byte[] _sessionKey;
+        // both null until the server answers, when there is no ticket to bring a key
+        private PacketCipher? _cipher;
+        private byte[]? _sessionKey;
         private readonly byte[] _salt;
+        // a client's side of the key exchange, only without a ticket and until the answer
+        private ECDiffieHellman? _keyPair;
+        // what a client without a ticket was told, only on the server's side
+        private byte[]? _answer;
         // the packet that asks to join; only on the client's side
         private readonly byte[]? _hello;
         // the peer has our keys; before that, nothing sent could be read
@@ -138,8 +143,8 @@ namespace ChaseNet2.Transport
             }
         }
 
-        private Connection(ConnectionManager manager, IPEndPoint endPoint, ulong connectionId, byte[] sessionKey, byte[] salt,
-            PacketCipher cipher, byte[]? hello, string? playerId)
+        private Connection(ConnectionManager manager, IPEndPoint endPoint, ulong connectionId, byte[]? sessionKey, byte[] salt,
+            PacketCipher? cipher, byte[]? hello, string? playerId)
         {
             _manager = manager;
             _remoteEndpoint = endPoint;
@@ -173,6 +178,24 @@ namespace ChaseNet2.Transport
         {
             var connection = new Connection(manager, endPoint, SessionKey.ConnectionId(ticket.SessionKey), ticket.SessionKey, salt,
                 new PacketCipher(ticket.SessionKey, salt, isInitiator: false), hello: null, ticket.PlayerId);
+            connection.SetState(ConnectionState.Connected);
+            return connection;
+        }
+
+        /// <summary>A client's connection to a server that takes clients without a ticket.</summary>
+        internal static Connection ToOpenServer(ConnectionManager manager, IPEndPoint endPoint)
+        {
+            var salt = RandomNumberGenerator.GetBytes(Handshake.SaltSize);
+            var keyPair = OpenHandshake.CreateKeyPair();
+            var hello = OpenHandshake.CreateHello(keyPair, salt);
+            return new Connection(manager, endPoint, OpenHandshake.ConnectionId(hello), sessionKey: null, salt, cipher: null, hello, playerId: null) { _keyPair = keyPair };
+        }
+
+        /// <summary>A server's connection to a client without a ticket.</summary>
+        internal static Connection FromOpenClient(ConnectionManager manager, IPEndPoint endPoint, ulong connectionId, byte[] sessionKey, byte[] salt, byte[] answer)
+        {
+            var connection = new Connection(manager, endPoint, connectionId, sessionKey, salt,
+                new PacketCipher(sessionKey, salt, isInitiator: false), hello: null, playerId: null) { _answer = answer };
             connection.SetState(ConnectionState.Connected);
             return connection;
         }
@@ -338,12 +361,20 @@ namespace ChaseNet2.Transport
             }
         }
 
-        internal bool IsRepeatedHello(byte[] salt) => PlayerId != null && _salt.AsSpan().SequenceEqual(salt);
+        internal bool IsRepeatedHello(byte[] salt) => (PlayerId != null || _answer != null) && _salt.AsSpan().SequenceEqual(salt);
 
-        internal void SendWelcome() => SendSealed(PacketType.Welcome, ReadOnlySpan<byte>.Empty);
+        internal void SendWelcome()
+        {
+            if (_answer != null)
+            {
+                _manager.SendPacket(_answer, RemoteEndpoint);
+                return;
+            }
+            SendSealed(PacketType.Welcome, ReadOnlySpan<byte>.Empty);
+        }
 
         private void SendSealed(PacketType type, ReadOnlySpan<byte> content) =>
-            _manager.SendPacket(_cipher.Seal(type, ConnectionId, content), RemoteEndpoint);
+            _manager.SendPacket(_cipher!.Seal(type, ConnectionId, content), RemoteEndpoint);
 
         /// <summary>
         /// Set the connection state. Callable from any thread.
@@ -386,7 +417,7 @@ namespace ChaseNet2.Transport
             var type = (PacketType)packet[0];
             if (type == PacketType.Refusal)
             {
-                if (_accepted || !Handshake.TryReadRefusal(packet, _sessionKey, _salt, out var reason))
+                if (_accepted || _sessionKey == null || !Handshake.TryReadRefusal(packet, _sessionKey, _salt, out var reason))
                 {
                     return false;
                 }
@@ -395,7 +426,13 @@ namespace ChaseNet2.Transport
                 return true;
             }
 
-            if (!_cipher.TryOpen(packet, out var content, out var isNewest))
+            if (type == PacketType.OpenAnswer)
+            {
+                return HandleOpenAnswer(packet);
+            }
+
+            // without a ticket, what overtook the answer cannot be read yet; reliable messages come again
+            if (_cipher == null || !_cipher.TryOpen(packet, out var content, out var isNewest))
             {
                 return false;
             }
@@ -408,10 +445,7 @@ namespace ChaseNet2.Transport
 
             if (!_accepted)
             {
-                _accepted = true;
-                LastReceivedPong = DateTime.UtcNow;
-                TryTransitionState(ConnectionState.Started, ConnectionState.Connected);
-                Log.Logger.Information("Connection {ConnectionID} established with {EndPoint}", ConnectionId, RemoteEndpoint);
+                Accept();
             }
 
             switch (type)
@@ -424,6 +458,40 @@ namespace ChaseNet2.Transport
                     _manager.Close(this, CloseReason.ClosedByPeer);
                     break;
             }
+            return true;
+        }
+
+        private void Accept()
+        {
+            _accepted = true;
+            LastReceivedPong = DateTime.UtcNow;
+            TryTransitionState(ConnectionState.Started, ConnectionState.Connected);
+            Log.Logger.Information("Connection {ConnectionID} established with {EndPoint}", ConnectionId, RemoteEndpoint);
+        }
+
+        private bool HandleOpenAnswer(byte[] packet)
+        {
+            if (_accepted)
+            {
+                // the server answers every copy of the hello; the first answer counted
+                return _keyPair == null && _hello?[0] == (byte)PacketType.OpenHello;
+            }
+            if (_keyPair == null || !OpenHandshake.TryReadAnswer(packet, _keyPair, _hello!, out var sessionKey, out var reason))
+            {
+                return false;
+            }
+            if (reason != CloseReason.None)
+            {
+                Log.Logger.Warning("{EndPoint} refused the connection: {Reason}", RemoteEndpoint, reason);
+                _manager.Close(this, reason);
+                return true;
+            }
+
+            _sessionKey = sessionKey;
+            _cipher = new PacketCipher(sessionKey, _salt, isInitiator: true);
+            _keyPair.Dispose();
+            _keyPair = null;
+            Accept();
             return true;
         }
 
@@ -699,14 +767,15 @@ namespace ChaseNet2.Transport
         /// </summary>
         internal void ShutDown(int goodbyes)
         {
-            if (CloseReason == CloseReason.ClosedHere)
+            if (CloseReason == CloseReason.ClosedHere && _cipher != null)
             {
                 for (int i = 0; i < goodbyes; i++)
                 {
                     SendSealed(PacketType.Goodbye, ReadOnlySpan<byte>.Empty);
                 }
             }
-            _cipher.Dispose();
+            _cipher?.Dispose();
+            _keyPair?.Dispose();
 
             foreach (var sent in _trackedSentMessages.Values)
             {

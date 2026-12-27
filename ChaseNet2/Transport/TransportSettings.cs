@@ -34,9 +34,16 @@ namespace ChaseNet2.Transport
         public float SimulatedPacketLoss { get; set; } = 0;
 
         /// <summary>
-        /// Opens the tickets of clients that want to connect. Without it no connections are accepted.
+        /// Opens the tickets of clients that want to connect. Without it nobody gets in with a ticket.
         /// </summary>
         public TicketKey? TicketKey { get; set; }
+
+        /// <summary>
+        /// Also lets in clients without a ticket (<see cref="ConnectionManager.CreateConnection(System.Net.IPEndPoint)"/>).
+        /// Off by default: anybody who reaches the port can then connect, and the server does not learn who it is
+        /// (<see cref="Connection.PlayerId"/> is null).
+        /// </summary>
+        public bool AllowUnauthenticated { get; set; }
 
         /// <summary>
         /// How long to wait for the first answer before a connection fails with <see cref="CloseReason.NoAnswer"/>.

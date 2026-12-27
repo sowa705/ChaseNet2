@@ -79,7 +79,9 @@ namespace ChaseNet2.Transport
 
         // --- network thread state ---
         private readonly ConcurrentQueue<Connection> _closingConnections = new ConcurrentQueue<Connection>();
-        // connection IDs of the tickets that let somebody in, until the ticket expires
+        /// <summary>For how long a hello without a ticket works only once.</summary>
+        private static readonly TimeSpan OpenHelloMemory = TimeSpan.FromMinutes(1);
+        // connection IDs of the tickets that let somebody in, until the ticket expires; also those of recent hellos without one
         private readonly Dictionary<ulong, DateTimeOffset> _usedTickets = new Dictionary<ulong, DateTimeOffset>();
         private readonly Stopwatch _statisticsStopwatch = Stopwatch.StartNew();
         private long _lastSentBytes;
@@ -204,6 +206,22 @@ namespace ChaseNet2.Transport
             AddConnection(c);
 
             Log.Logger.Information("Created connection to {0} with id {1}", endPoint, c.ConnectionId);
+
+            return c;
+        }
+
+        /// <summary>
+        /// Join a server that lets in clients without a ticket (<see cref="TransportSettings.AllowUnauthenticated"/>). The
+        /// connection is encrypted, but nobody proves who they are. A server that does not allow it does not answer.
+        /// Callable from any thread.
+        /// </summary>
+        public Connection CreateConnection(IPEndPoint endPoint)
+        {
+            ThrowIfDisposed();
+            var c = Connection.ToOpenServer(this, endPoint);
+            AddConnection(c);
+
+            Log.Logger.Information("Created connection to {0} with id {1}, without a ticket", endPoint, c.ConnectionId);
 
             return c;
         }
@@ -669,6 +687,11 @@ namespace ChaseNet2.Transport
                     HandleHello(packet, sender);
                     return;
                 }
+                if (packet[0] == (byte)PacketType.OpenHello)
+                {
+                    HandleOpenHello(packet, sender);
+                    return;
+                }
 
                 var connectionId = BinaryPrimitives.ReadUInt64LittleEndian(packet.AsSpan(1));
                 var connection = _connections.Find(x => x.ConnectionId == connectionId);
@@ -716,13 +739,58 @@ namespace ChaseNet2.Transport
             }
 
             _usedTickets.Add(id, ticket.ExpiresAt);
-            var connection = Connection.FromClient(this, sender, ticket, salt);
+            Welcome(Connection.FromClient(this, sender, ticket, salt));
+        }
+
+        private void HandleOpenHello(byte[] packet, IPEndPoint sender)
+        {
+            if (!Settings.AllowUnauthenticated || !OpenHandshake.IsHello(packet))
+            {
+                Statistics.AddRejectedPacket();
+                Log.Logger.Debug("Rejected a hello without a ticket from {EndPoint}", sender);
+                return;
+            }
+
+            var id = OpenHandshake.ConnectionId(packet);
+            var salt = OpenHandshake.SaltOf(packet);
+            var existing = _connections.Find(x => x.ConnectionId == id);
+            if (existing != null && existing.IsRepeatedHello(salt))
+            {
+                existing.SendWelcome();
+                return;
+            }
+            // a late copy from a client that has already left
+            if (existing != null || _usedTickets.ContainsKey(id))
+            {
+                Statistics.AddRejectedPacket();
+                return;
+            }
+
+            var refusal = _connections.Count >= Settings.MaximumConnections ? CloseReason.ServerFull : CloseReason.None;
+            if (!OpenHandshake.TryAnswer(packet, refusal, out var sessionKey, out var answer))
+            {
+                Statistics.AddRejectedPacket();
+                return;
+            }
+            if (refusal != CloseReason.None)
+            {
+                Log.Logger.Warning("Refused a connection from {EndPoint}: {Reason}", sender, refusal);
+                SendPacket(answer, sender);
+                return;
+            }
+
+            _usedTickets.Add(id, DateTimeOffset.UtcNow + OpenHelloMemory);
+            Welcome(Connection.FromOpenClient(this, sender, id, sessionKey, salt, answer));
+        }
+
+        private void Welcome(Connection connection)
+        {
             AddConnection(connection);
             // handlers learn about it before any of its messages are dispatched
             EnqueueDispatchEvent(DispatchKind.ConnectionAttached, connection);
             connection.SendWelcome();
 
-            Log.Logger.Information("Accepted a connection from {EndPoint} with id {ConnectionId}", sender, id);
+            Log.Logger.Information("Accepted a connection from {EndPoint} with id {ConnectionId}", connection.RemoteEndpoint, connection.ConnectionId);
         }
 
         /// <summary>

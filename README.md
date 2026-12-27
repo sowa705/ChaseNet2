@@ -9,7 +9,7 @@ Peer to peer networking library written in pure C#
   * Low latency - UDP based
   * Message acknowledgement and retransmission
   * Every packet is encrypted and authenticated (AES-256-GCM); changed, forged and repeated packets are dropped
-* Only invited clients can connect: a backend or the server itself issues tickets
+* Only invited clients can connect: a backend or the server itself issues tickets. A server can also allow everybody
 * Also runs inside one process without opening a socket, for example for a singleplayer game
 
 ## Basic Usage
@@ -72,6 +72,24 @@ connection.PlayerId // "alice", taken from the ticket
 * The holder of the ticket key could decrypt recorded traffic: there is no forward secrecy.
 * The tracker gives every two peers a session key of their own, so peers need no tickets for each other
   (`AttachConnectionAsync`). The tracker itself could read their traffic.
+
+### Without tickets
+
+A server may let in everybody who reaches its port. This is off unless the server asks for it:
+
+```csharp
+server.Settings.AllowUnauthenticated = true;
+
+var connection = client.CreateConnection(serverEndPoint);
+```
+
+* Both sides agree on a key for this connection (ECDH, P-256), and its packets are sealed like any other. Somebody who
+  only listens cannot read them. Nobody proves who they are, though: somebody in between could pose as the server.
+* `Connection.PlayerId` is null on the server. Clients with a ticket still get in, with their player ID, when the server
+  has a `TicketKey` too.
+* A server that does not allow it does not answer, so the connection ends with `NoAnswer`.
+* Anybody can take up connections, also with forged sender addresses, until `MaximumConnections` is reached. Use it on
+  a local network, for development, or where that does not matter.
 
 ### Without a socket
 

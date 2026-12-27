@@ -17,6 +17,10 @@ namespace ChaseNet2.Transport
         Data = 4,
         /// <summary>Sealed: the sender closed the connection.</summary>
         Goodbye = 5,
+        /// <summary>Client to server, not sealed: a hello without a ticket, see <see cref="OpenHandshake"/>.</summary>
+        OpenHello = 6,
+        /// <summary>Server to client, not sealed: the answer to it, whether good or bad.</summary>
+        OpenAnswer = 7,
     }
 
     /// <summary>
