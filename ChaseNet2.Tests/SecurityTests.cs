@@ -210,13 +210,17 @@ public class SecurityTests
         Assert.True(await Helpers.UpdateUntil(() => { Relay(); return connection.State == ConnectionState.Connected; }, server, client));
 
         var accepted = Assert.Single(server.Connections);
-        for (int i = 0; i < 200; i++)
+        // a few at a time: three times everything at once does not fit into the socket buffers of Linux, and what is unreliable is lost then
+        for (int sent = 20; sent <= 200; sent += 20)
         {
-            connection.EnqueueMessage(MessageType.Unreliable, 1000, new DummyMessage(300));
-            accepted.EnqueueMessage(MessageType.Unreliable, 1000, new DummyMessage(300));
+            for (int i = 0; i < 20; i++)
+            {
+                connection.EnqueueMessage(MessageType.Unreliable, 1000, new DummyMessage(300));
+                accepted.EnqueueMessage(MessageType.Unreliable, 1000, new DummyMessage(300));
+            }
+            Assert.True(await Helpers.UpdateUntil(() => { Relay(); return accepted.IncomingMessages.Count >= sent && connection.IncomingMessages.Count >= sent; },
+                server, client));
         }
-        Assert.True(await Helpers.UpdateUntil(() => { Relay(); return accepted.IncomingMessages.Count >= 200 && connection.IncomingMessages.Count >= 200; },
-            server, client));
         for (int i = 0; i < 5; i++)
         {
             Relay();
