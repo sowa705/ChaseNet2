@@ -16,7 +16,7 @@ public class Program
     static SessionClient Client;
     public static async Task Main(string[] args)
     {
-        // <tracker address:port> <the tracker's key> Host <file> | Client
+        // <tracker address:port> <invitation from the tracker> Host <file> | Client
         InitLogger();
         await InitNetwork(args[0], args[1]);
 
@@ -63,13 +63,14 @@ public class Program
             }
         }
     }
-    private static async Task InitNetwork(string trackerEP, string trackerKey)
+    private static async Task InitNetwork(string trackerEP, string invitation)
     {
         Manager = new ConnectionManager();
         await Manager.Update();
 
+        var parts = invitation.Split('.');
         var trackerConnection = Manager.CreateConnection(IPEndPoint.Parse(trackerEP),
-            TicketKey.FromBase64(trackerKey).Issue(Environment.MachineName, TimeSpan.FromMinutes(1)));
+            new ConnectionGrant(Convert.FromBase64String(parts[0]), Convert.FromBase64String(parts[1])));
 
         Client = new SessionClient("TrackerSession", Manager, trackerConnection);
 

@@ -37,24 +37,24 @@ namespace ChaseNet2.Transport
 
         private readonly AesGcm _seal;
         private readonly AesGcm _open;
-        private readonly ReplayWindow _received = new ReplayWindow();
-        private ulong _nextNumber;
+        private readonly PacketNumbers _numbers;
 
-        /// <param name="firstNumber">
-        /// Number of the first packet sent. The same key, salt and direction must never see a number twice.
+        /// <param name="numbers">
+        /// The same key, salt and direction must never see a number twice: who uses them again has to pass the numbers used
+        /// so far. Null counts from 0.
         /// </param>
-        public PacketCipher(byte[] sessionKey, ReadOnlySpan<byte> salt, bool isInitiator, ulong firstNumber = 0)
+        public PacketCipher(byte[] sessionKey, ReadOnlySpan<byte> salt, bool isInitiator, PacketNumbers? numbers = null)
         {
             var fromInitiator = new AesGcm(SessionKey.Derive(sessionKey, salt, "from initiator"), TagSize);
             var toInitiator = new AesGcm(SessionKey.Derive(sessionKey, salt, "to initiator"), TagSize);
             _seal = isInitiator ? fromInitiator : toInitiator;
             _open = isInitiator ? toInitiator : fromInitiator;
-            _nextNumber = firstNumber;
+            _numbers = numbers ?? new PacketNumbers(0);
         }
 
         public byte[] Seal(PacketType type, ulong connectionId, ReadOnlySpan<byte> content)
         {
-            var number = _nextNumber++;
+            var number = _numbers.Next++;
             var packet = new byte[Overhead + content.Length];
             packet[0] = (byte)type;
             BinaryPrimitives.WriteUInt64LittleEndian(packet.AsSpan(1), connectionId);
@@ -78,7 +78,7 @@ namespace ChaseNet2.Transport
             }
 
             var number = BinaryPrimitives.ReadUInt64LittleEndian(packet[9..]);
-            if (!_received.IsNew(number))
+            if (!_numbers.Received.IsNew(number))
             {
                 return false;
             }
@@ -96,7 +96,7 @@ namespace ChaseNet2.Transport
             }
 
             // only a genuine packet may move the window
-            isNewest = _received.Add(number);
+            isNewest = _numbers.Received.Add(number);
             content = opened;
             return true;
         }
@@ -112,6 +112,17 @@ namespace ChaseNet2.Transport
             _seal.Dispose();
             _open.Dispose();
         }
+    }
+
+    /// <summary>
+    /// The packet numbers one side of a connection has sent and received. Owned by the network thread.
+    /// </summary>
+    internal sealed class PacketNumbers
+    {
+        public PacketNumbers(ulong first) => Next = first;
+
+        public ulong Next { get; set; }
+        public ReplayWindow Received { get; } = new ReplayWindow();
     }
 
     /// <summary>
@@ -147,7 +158,8 @@ namespace ChaseNet2.Transport
                 }
                 else
                 {
-                    for (ulong skipped = _highest + 1; skipped <= number; skipped++)
+                    // downwards: counting up past the highest number there is would never end
+                    for (ulong skipped = number; skipped > _highest; skipped--)
                     {
                         _seen[Word(skipped)] &= ~Bit(skipped);
                     }

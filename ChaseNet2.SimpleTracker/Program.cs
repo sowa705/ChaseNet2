@@ -10,12 +10,17 @@ Logger logger = new LoggerConfiguration()
 
 Log.Logger = logger;
 
-// Whoever has the key may join. Pass one to keep it between runs.
-var key = args.Length > 0 ? TicketKey.FromBase64(args[0]) : TicketKey.Generate();
-if (args.Length == 0)
+// The key stays here, and is new at every start. Each peer gets an invitation of its own, which works once.
+var key = TicketKey.Generate();
+Console.WriteLine("Type a peer's name to invite it.");
+_ = Task.Run(() =>
 {
-    Console.WriteLine($"Key for the peers: {key.ToBase64()}");
-}
+    while (Console.ReadLine() is { } name)
+    {
+        var grant = key.Issue(name, TimeSpan.FromMinutes(10));
+        Console.WriteLine($"Invitation for {name}, valid for 10 minutes: {Convert.ToBase64String(grant.SessionKey)}.{Convert.ToBase64String(grant.Ticket)}");
+    }
+});
 
 ConnectionManager cm = new ConnectionManager(2137);
 cm.Settings.TicketKey = key;

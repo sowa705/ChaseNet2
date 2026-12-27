@@ -83,6 +83,8 @@ namespace ChaseNet2.Transport
         private static readonly TimeSpan OpenHelloMemory = TimeSpan.FromMinutes(1);
         // connection IDs of the tickets that let somebody in, until the ticket expires; also those of recent hellos without one
         private readonly Dictionary<ulong, DateTimeOffset> _usedTickets = new Dictionary<ulong, DateTimeOffset>();
+        // by session key and side; a key may come back as long as this manager lives
+        private readonly ConcurrentDictionary<(ulong, bool), PacketNumbers> _peerNumbers = new ConcurrentDictionary<(ulong, bool), PacketNumbers>();
         private readonly Stopwatch _statisticsStopwatch = Stopwatch.StartNew();
         private long _lastSentBytes;
         private long _lastReceivedBytes;
@@ -157,10 +159,17 @@ namespace ChaseNet2.Transport
         {
             ThrowIfDisposed();
             var c = Connection.ToPeer(this, target);
-            AddConnection(c);
-            EnqueueDispatchEvent(DispatchKind.ConnectionAttached, c);
+            AddConnection(c, announce: true);
             return Task.FromResult(c);
         }
+
+        /// <summary>
+        /// The packet numbers used with a peer's key so far. The first one comes from the clock, for a key that was used
+        /// before this manager was there.
+        /// </summary>
+        internal PacketNumbers NumbersForPeer(ConnectionTarget target) =>
+            _peerNumbers.GetOrAdd((SessionKey.ConnectionId(target.SessionKey), target.IsInitiator),
+                _ => new PacketNumbers((ulong)(DateTime.UtcNow.Ticks / TimeSpan.TicksPerMicrosecond)));
 
         /// <summary>
         /// Close a connection. Callable from any thread. It disappears from <see cref="Connections"/> immediately,
@@ -226,10 +235,20 @@ namespace ChaseNet2.Transport
             return c;
         }
 
-        private void AddConnection(Connection c)
+        /// <param name="announce">Handlers learn about it, before any of its messages and before its removal.</param>
+        private void AddConnection(Connection c, bool announce = false)
         {
             lock (_connectionsLock)
             {
+                if (_connections.Exists(x => x.ConnectionId == c.ConnectionId))
+                {
+                    // packets find their connection by the ID, so the second one would never get any
+                    throw new InvalidOperationException($"There is a connection with the ID {c.ConnectionId} already; a grant is for one connection");
+                }
+                if (announce)
+                {
+                    EnqueueDispatchEvent(DispatchKind.ConnectionAttached, c);
+                }
                 _connections = _connections.Add(c);
                 Statistics.ConnectionCount = _connections.Count;
             }
@@ -559,6 +578,12 @@ namespace ChaseNet2.Transport
         {
             lock (_dispatchLock)
             {
+                if (connection.IsRemovalQueued)
+                {
+                    // another thread closed it while the network thread was reading this packet
+                    return;
+                }
+
                 bool sequenced = message.Type.HasFlag(MessageType.Sequenced);
                 if (sequenced && _pendingSequenced.TryGetValue((connection, message.ChannelID), out var pending))
                 {
@@ -591,6 +616,7 @@ namespace ChaseNet2.Transport
         {
             lock (_dispatchLock)
             {
+                connection.IsRemovalQueued |= kind == DispatchKind.ConnectionRemoved;
                 _dispatchQueue.Add(new DispatchItem(kind, connection, null));
             }
         }
@@ -722,7 +748,7 @@ namespace ChaseNet2.Transport
             if (existing != null && existing.IsRepeatedHello(salt))
             {
                 // our answer was lost and the peer retried
-                existing.SendWelcome();
+                existing.SendWelcome(sender);
                 return;
             }
 
@@ -756,7 +782,7 @@ namespace ChaseNet2.Transport
             var existing = _connections.Find(x => x.ConnectionId == id);
             if (existing != null && existing.IsRepeatedHello(salt))
             {
-                existing.SendWelcome();
+                existing.SendWelcome(sender);
                 return;
             }
             // a late copy from a client that has already left
@@ -785,10 +811,8 @@ namespace ChaseNet2.Transport
 
         private void Welcome(Connection connection)
         {
-            AddConnection(connection);
-            // handlers learn about it before any of its messages are dispatched
-            EnqueueDispatchEvent(DispatchKind.ConnectionAttached, connection);
-            connection.SendWelcome();
+            AddConnection(connection, announce: true);
+            connection.SendWelcome(connection.RemoteEndpoint);
 
             Log.Logger.Information("Accepted a connection from {EndPoint} with id {ConnectionId}", connection.RemoteEndpoint, connection.ConnectionId);
         }
@@ -822,6 +846,7 @@ namespace ChaseNet2.Transport
 
         /// <summary>
         /// Tell every peer goodbye, stop the network thread, close the socket and fail every undelivered reliable message.
+        /// Handlers learn about the closed connections when <see cref="Dispatch"/> is called once more.
         /// </summary>
         public void Dispose()
         {
@@ -840,8 +865,7 @@ namespace ChaseNet2.Transport
             // the network thread is gone (unless Dispose was called from it), so its state can be touched here
             foreach (var connection in _connections)
             {
-                connection.MarkClosed(CloseReason.ClosedHere);
-                _closingConnections.Enqueue(connection);
+                Close(connection, CloseReason.ClosedHere);
             }
             ShutDownClosedConnections();
             _socket.Dispose();

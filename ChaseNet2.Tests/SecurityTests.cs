@@ -279,6 +279,128 @@ public class SecurityTests
         }
     }
 
+    [Fact]
+    public async Task HighestPacketNumberDoesNotStopTheReceiver()
+    {
+        var window = new ReplayWindow();
+        window.Add(ulong.MaxValue - 1);
+
+        // on a thread of its own: this once never came back
+        Assert.True(await Task.Run(() => window.Add(ulong.MaxValue)).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(window.IsNew(ulong.MaxValue));
+        Assert.False(window.IsNew(ulong.MaxValue - 1));
+        Assert.True(window.IsNew(ulong.MaxValue - 2));
+    }
+
+    [Fact]
+    public async Task PeerThatIsAttachedAgainTakesNoOldPacketsAndRepeatsNoNumber()
+    {
+        var network = new InProcessNetwork();
+        using var manager = Client(network);
+        using var peer = network.Open(100_000);
+        var key = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        var target = new ConnectionTarget { ConnectionId = 5, EndPoint = peer.LocalEndPoint!, SessionKey = key, IsInitiator = true };
+        using var cipher = new PacketCipher(key, ReadOnlySpan<byte>.Empty, isInitiator: false);
+        var recorded = cipher.Seal(PacketType.Goodbye, 5, ReadOnlySpan<byte>.Empty);
+        var numbers = new List<ulong>();
+
+        for (int attached = 0; attached < 3; attached++)
+        {
+            var connection = await manager.AttachConnectionAsync(target);
+            // the first genuine packet is enough, without waiting for an answer to a ping
+            peer.Send(cipher.Seal(PacketType.Data, 5, ReadOnlySpan<byte>.Empty), manager.LocalEndPoint!);
+            connection.EnqueueMessage(MessageType.Unreliable, 1000, new DummyMessage(10));
+            await manager.Update();
+            Assert.Equal(ConnectionState.Connected, connection.State);
+
+            peer.Send(recorded, manager.LocalEndPoint!);
+            await manager.Update();
+            Assert.Equal(attached == 0 ? CloseReason.ClosedByPeer : CloseReason.None, connection.CloseReason);
+            manager.RemoveConnection(5);
+            await manager.Update();
+
+            while (peer.HasPacket)
+            {
+                numbers.Add(System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(peer.Receive(out _).AsSpan(9)));
+            }
+        }
+        Assert.True(numbers.Count >= 3);
+        Assert.Equal(numbers.Count, numbers.Distinct().Count());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RepeatedHelloIsAnsweredWhereItCameFrom(bool ticket)
+    {
+        var network = new InProcessNetwork();
+        using var server = Server(network, s => s.AllowUnauthenticated = true);
+        using var before = network.Open(10_000);
+        using var after = network.Open(10_000);
+        using var keyPair = OpenHandshake.CreateKeyPair();
+        var salt = new byte[Handshake.SaltSize];
+        var hello = ticket ? Handshake.CreateHello(server.Settings.TicketKey!.Issue("player", Minute), salt) : OpenHandshake.CreateHello(keyPair, salt);
+
+        before.Send(hello, server.LocalEndPoint!);
+        await server.Update();
+        Assert.True(before.HasPacket);
+        after.Send(hello, server.LocalEndPoint!);
+        await server.Update();
+
+        Assert.True(after.HasPacket);
+        Assert.Equal((byte)(ticket ? PacketType.Welcome : PacketType.OpenAnswer), after.Receive(out _)![0]);
+        // a copy of a hello proves nothing about where the client is
+        Assert.Equal(before.LocalEndPoint, Assert.Single(server.Connections).RemoteEndpoint);
+    }
+
+    [Fact]
+    public void UnusableGrantIsRefusedAtOnce()
+    {
+        using var client = Client(new InProcessNetwork());
+        var server = new IPEndPoint(IPAddress.Loopback, 1);
+        var grant = TicketKey.Generate().Issue("player", Minute);
+
+        Assert.Throws<ArgumentNullException>(() => client.CreateConnection(server, null!));
+        Assert.Throws<ArgumentException>(() => client.CreateConnection(server, grant with { SessionKey = new byte[31] }));
+        Assert.Throws<ArgumentException>(() => client.CreateConnection(server, grant with { Ticket = Array.Empty<byte>() }));
+        Assert.Throws<ArgumentException>(() => client.CreateConnection(server, grant with { Ticket = new byte[5000] }));
+        client.CreateConnection(server, grant);
+        Assert.Throws<InvalidOperationException>(() => client.CreateConnection(server, grant));
+        Assert.Single(client.Connections);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RemovalIsTheLastThingHandlersHearOfAConnection(bool dispose)
+    {
+        var network = new InProcessNetwork();
+        using var server = Server(network);
+        using var client = Client(network);
+        var connection = Helpers.Join(client, server);
+        Assert.True(await Helpers.UpdateUntil(() => connection.State == ConnectionState.Connected, server, client));
+        var accepted = Assert.Single(server.Connections);
+        var removed = new List<Connection>();
+        server.ConnectionRemoved += removed.Add;
+
+        if (dispose)
+        {
+            server.Dispose();
+        }
+        else
+        {
+            server.RemoveConnection(accepted.ConnectionId);
+        }
+        // as from a packet that was being read meanwhile
+        server.EnqueueForDispatch(accepted, new NetworkMessage(1, 1000, MessageType.Reliable, new DummyMessage(1)));
+        server.Dispatch();
+
+        Assert.Equal(accepted, Assert.Single(removed));
+        Assert.Empty(accepted.IncomingMessages);
+        Assert.Empty(server.Connections);
+        Assert.Equal(0, server.Statistics.ConnectionCount);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

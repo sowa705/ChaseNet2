@@ -167,6 +167,16 @@ namespace ChaseNet2.Transport
         /// <summary>A client's connection to a server.</summary>
         internal static Connection ToServer(ConnectionManager manager, IPEndPoint endPoint, ConnectionGrant grant)
         {
+            ArgumentNullException.ThrowIfNull(grant);
+            if (grant.SessionKey is not { Length: SessionKey.Size })
+            {
+                throw new ArgumentException($"A grant needs a session key of {SessionKey.Size} bytes", nameof(grant));
+            }
+            if (grant.Ticket is not { Length: > 0 and <= TicketKey.MaxTicketSize })
+            {
+                throw new ArgumentException($"A grant needs a ticket of at most {TicketKey.MaxTicketSize} bytes", nameof(grant));
+            }
+
             // new for every connection, so that joining twice with one grant cannot repeat a packet number under one key
             var salt = RandomNumberGenerator.GetBytes(Handshake.SaltSize);
             return new Connection(manager, endPoint, SessionKey.ConnectionId(grant.SessionKey), grant.SessionKey, salt,
@@ -208,11 +218,10 @@ namespace ChaseNet2.Transport
                 throw new ArgumentException($"A connection to a peer needs a session key of {SessionKey.Size} bytes", nameof(target));
             }
 
-            // There is no handshake to agree on a salt. Counting from the clock keeps packet numbers unique when the same
-            // peer is attached again with the same key.
-            var microseconds = (ulong)(DateTime.UtcNow.Ticks / TimeSpan.TicksPerMicrosecond);
+            // There is no handshake to agree on a salt, so a peer that is attached again with the same key goes on with the
+            // same packet numbers.
             return new Connection(manager, target.EndPoint, target.ConnectionId, target.SessionKey, Array.Empty<byte>(),
-                new PacketCipher(target.SessionKey, ReadOnlySpan<byte>.Empty, target.IsInitiator, microseconds), hello: null, playerId: null);
+                new PacketCipher(target.SessionKey, ReadOnlySpan<byte>.Empty, target.IsInitiator, manager.NumbersForPeer(target)), hello: null, playerId: null);
         }
 
         /// <summary>
@@ -361,16 +370,22 @@ namespace ChaseNet2.Transport
             }
         }
 
+        /// <summary>
+        /// Set under the dispatch queue's lock once the removal is queued: nothing of the connection may follow it.
+        /// </summary>
+        internal bool IsRemovalQueued { get; set; }
+
         internal bool IsRepeatedHello(byte[] salt) => (PlayerId != null || _answer != null) && _salt.AsSpan().SequenceEqual(salt);
 
-        internal void SendWelcome()
+        /// <param name="receiver">Where the hello came from: the address may have changed since the first one.</param>
+        internal void SendWelcome(IPEndPoint receiver)
         {
             if (_answer != null)
             {
-                _manager.SendPacket(_answer, RemoteEndpoint);
+                _manager.SendPacket(_answer, receiver);
                 return;
             }
-            SendSealed(PacketType.Welcome, ReadOnlySpan<byte>.Empty);
+            _manager.SendPacket(_cipher!.Seal(PacketType.Welcome, ConnectionId, ReadOnlySpan<byte>.Empty), receiver);
         }
 
         private void SendSealed(PacketType type, ReadOnlySpan<byte> content) =>
@@ -446,6 +461,11 @@ namespace ChaseNet2.Transport
             if (!_accepted)
             {
                 Accept();
+            }
+            else
+            {
+                // between peers there is no welcome: the first genuine packet shows that the other one is there
+                TryTransitionState(ConnectionState.Started, ConnectionState.Connected);
             }
 
             switch (type)
