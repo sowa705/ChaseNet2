@@ -27,7 +27,8 @@ namespace ChaseNet2.Transport
         public abstract Task OnManagerConnect(Connection connection);
 
         /// <summary>
-        /// Called on all handlers after <see cref="ConnectionManager.RemoveConnection"/>, on the dispatching thread.
+        /// Called on all handlers after a connection ended for whatever <see cref="Connection.CloseReason"/>, on the
+        /// dispatching thread and after its last message.
         /// </summary>
         public virtual void OnManagerDisconnect(Connection connection)
         {

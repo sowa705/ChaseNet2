@@ -34,9 +34,20 @@ namespace ChaseNet2.Transport
         public float SimulatedPacketLoss { get; set; } = 0;
 
         /// <summary>
-        /// Whether incoming connection requests are accepted.
+        /// Opens the tickets of clients that want to connect. Without it no connections are accepted.
         /// </summary>
-        public bool AcceptNewConnections { get; set; } = false;
+        public TicketKey? TicketKey { get; set; }
+
+        /// <summary>
+        /// How long to wait for the first answer before a connection fails with <see cref="CloseReason.NoAnswer"/>.
+        /// </summary>
+        public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+        /// <summary>
+        /// How often a client asks to join until it is answered.
+        /// </summary>
+        public TimeSpan ConnectRetryInterval { get; set; } = TimeSpan.FromSeconds(0.5);
+
         public int MaximumConnections { get; set; } = 16; // default is maximum limit, can be changed according to your needs.
 
         /// <summary>

@@ -40,7 +40,7 @@ public class ThreadedModeTests
     private static async Task<Pair> StartPair(TransportSettings? settings = null, Action<ConnectionManager>? configureServer = null)
     {
         var server = new ConnectionManager(settings ?? FastSettings(), 0);
-        server.Settings.AcceptNewConnections = true;
+        server.Settings.TicketKey = TicketKey.Generate();
         var client = new ConnectionManager(settings ?? FastSettings());
 
         server.Serializer.RegisterType(typeof(DummyMessage));
@@ -50,7 +50,7 @@ public class ThreadedModeTests
         server.Start();
         client.Start();
 
-        var connection = client.CreateConnection(new IPEndPoint(IPAddress.Loopback, server.LocalEndPoint!.Port));
+        var connection = Helpers.Join(client, server);
 
         Assert.True(await WaitUntil(() =>
         {
@@ -306,13 +306,12 @@ public class ThreadedModeTests
     public async Task DisposeStopsNetworkThreadAndClosesSocket()
     {
         var server = new ConnectionManager(FastSettings(), 0);
-        server.Settings.AcceptNewConnections = true;
         var port = server.LocalEndPoint!.Port;
         server.Start();
         Assert.True(server.IsRunning);
 
         // a connection that never completes its handshake keeps its reliable message pending
-        var nobody = server.CreateConnection(new IPEndPoint(IPAddress.Loopback, 9));
+        var nobody = server.CreateConnection(new IPEndPoint(IPAddress.Loopback, 9), TicketKey.Generate().Issue("player", TimeSpan.FromMinutes(1)));
         var pending = nobody.EnqueueMessage(MessageType.Reliable, 1000, Numbered(1));
         var delivery = nobody.WaitForDeliveryAsync(pending);
         await Task.Delay(100);

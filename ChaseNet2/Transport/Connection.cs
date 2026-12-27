@@ -9,7 +9,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using ChaseNet2.Extensions;
 using ChaseNet2.Transport.Messages;
-using Org.BouncyCastle.Crypto;
 using Serilog;
 
 namespace ChaseNet2.Transport
@@ -25,17 +24,35 @@ namespace ChaseNet2.Transport
     /// </summary>
     public partial class Connection
     {
-        public AsymmetricKeyParameter? PeerPublicKey;
-        public ulong ConnectionId { get; private set; }
+        public ulong ConnectionId { get; }
 
-        public IPEndPoint RemoteEndpoint;
+        /// <summary>
+        /// Who the ticket says the peer is. Only on the server's side of a connection; null elsewhere.
+        /// </summary>
+        public string? PlayerId { get; }
+
+        /// <summary>
+        /// Where the peer is. It follows a client or peer whose address changes, as when a phone leaves Wi-Fi.
+        /// </summary>
+        public IPEndPoint RemoteEndpoint
+        {
+            get => _remoteEndpoint;
+            private set => _remoteEndpoint = value;
+        }
+
+        private volatile IPEndPoint _remoteEndpoint;
         private readonly ConnectionManager _manager;
 
         private int _state = (int)ConnectionState.Started;
 
         public ConnectionState State => (ConnectionState)Volatile.Read(ref _state);
 
-        private volatile byte[]? _sharedKey;
+        /// <summary>
+        /// Why the connection is over; <see cref="ChaseNet2.Transport.CloseReason.None"/> while it is not.
+        /// </summary>
+        public CloseReason CloseReason => (CloseReason)Volatile.Read(ref _closeReason);
+
+        private int _closeReason;
 
         /// <summary>
         /// Messages that arrived on a channel with no registered handler. Filled on the dispatching thread.
@@ -53,9 +70,14 @@ namespace ChaseNet2.Transport
         private readonly HashSet<ulong> _receivedMessageIds = new HashSet<ulong>();
         private readonly Queue<ulong> _receivedMessageIdOrder = new Queue<ulong>();
         private readonly Random _rng = new Random();
-        private bool _isOutgoing;
-        private bool _connectRequestPending;
-        private int _connectionRetryCount;
+        private readonly PacketCipher _cipher;
+        private readonly byte[] _sessionKey;
+        private readonly byte[] _salt;
+        // the packet that asks to join; only on the client's side
+        private readonly byte[]? _hello;
+        // the peer has our keys; before that, nothing sent could be read
+        private bool _accepted;
+        private readonly DateTime _createdAt = DateTime.UtcNow;
 
         // --- outgoing messages handed over from any thread ---
         private readonly object _pendingOutgoingLock = new object();
@@ -94,7 +116,7 @@ namespace ChaseNet2.Transport
             private set => Volatile.Write(ref _averagePing, value);
         }
 
-        public DateTime LastConnectionAttempt { get; private set; }
+        private DateTime _lastHello;
 
         /// <summary>
         /// Snapshot of the registered message handlers by channel.
@@ -116,26 +138,58 @@ namespace ChaseNet2.Transport
             }
         }
 
-        public Connection(ConnectionManager manager, ConnectionTarget target)
+        private Connection(ConnectionManager manager, IPEndPoint endPoint, ulong connectionId, byte[] sessionKey, byte[] salt,
+            PacketCipher cipher, byte[]? hello, string? playerId)
         {
-            PeerPublicKey = target.PublicKey;
-            RemoteEndpoint = target.EndPoint;
-            ConnectionId = target.ConnectionId;
-
             _manager = manager;
-
-            if (PeerPublicKey != null)
-            {
-                SetPeerPublicKey(PeerPublicKey);
-            }
+            _remoteEndpoint = endPoint;
+            ConnectionId = connectionId;
+            PlayerId = playerId;
+            _sessionKey = sessionKey;
+            _salt = salt;
+            _cipher = cipher;
+            _hello = hello;
+            _accepted = hello == null;
 
             IncomingMessages = new ConcurrentQueue<NetworkMessage>();
 
             LastPing = DateTime.UtcNow;
             LastReceivedPong = DateTime.UtcNow;
-            LastConnectionAttempt = DateTime.UtcNow;
 
             RegisterMessageHandler((ulong)InternalChannelType.ConnectionInternal, new InternalMessageHandler(), MessageDispatchMode.Inline);
+        }
+
+        /// <summary>A client's connection to a server.</summary>
+        internal static Connection ToServer(ConnectionManager manager, IPEndPoint endPoint, ConnectionGrant grant)
+        {
+            // new for every connection, so that joining twice with one grant cannot repeat a packet number under one key
+            var salt = RandomNumberGenerator.GetBytes(Handshake.SaltSize);
+            return new Connection(manager, endPoint, SessionKey.ConnectionId(grant.SessionKey), grant.SessionKey, salt,
+                new PacketCipher(grant.SessionKey, salt, isInitiator: true), Handshake.CreateHello(grant, salt), playerId: null);
+        }
+
+        /// <summary>A server's connection to a client whose ticket is good.</summary>
+        internal static Connection FromClient(ConnectionManager manager, IPEndPoint endPoint, ConnectionTicket ticket, byte[] salt)
+        {
+            var connection = new Connection(manager, endPoint, SessionKey.ConnectionId(ticket.SessionKey), ticket.SessionKey, salt,
+                new PacketCipher(ticket.SessionKey, salt, isInitiator: false), hello: null, ticket.PlayerId);
+            connection.SetState(ConnectionState.Connected);
+            return connection;
+        }
+
+        /// <summary>A connection to a peer that holds the same session key.</summary>
+        internal static Connection ToPeer(ConnectionManager manager, ConnectionTarget target)
+        {
+            if (target.SessionKey is not { Length: SessionKey.Size })
+            {
+                throw new ArgumentException($"A connection to a peer needs a session key of {SessionKey.Size} bytes", nameof(target));
+            }
+
+            // There is no handshake to agree on a salt. Counting from the clock keeps packet numbers unique when the same
+            // peer is attached again with the same key.
+            var microseconds = (ulong)(DateTime.UtcNow.Ticks / TimeSpan.TicksPerMicrosecond);
+            return new Connection(manager, target.EndPoint, target.ConnectionId, target.SessionKey, Array.Empty<byte>(),
+                new PacketCipher(target.SessionKey, ReadOnlySpan<byte>.Empty, target.IsInitiator, microseconds), hello: null, playerId: null);
         }
 
         /// <summary>
@@ -284,32 +338,12 @@ namespace ChaseNet2.Transport
             }
         }
 
-        /// <summary>
-        /// Send the connection request on the next network update (outgoing connections only).
-        /// </summary>
-        internal void RequestConnect()
-        {
-            _isOutgoing = true;
-            _connectRequestPending = true;
-        }
+        internal bool IsRepeatedHello(byte[] salt) => PlayerId != null && _salt.AsSpan().SequenceEqual(salt);
 
-        internal void SendConnectRequest()
-        {
-            ConnectionRequest request = new ConnectionRequest() { PublicKey = _manager.PublicKey, ConnectionId = ConnectionId };
-            _manager.SendPacket(_manager.Serializer.Serialize(request), RemoteEndpoint, ConnectionManager.ConnectionRequestId);
-        }
+        internal void SendWelcome() => SendSealed(PacketType.Welcome, ReadOnlySpan<byte>.Empty);
 
-        internal void SendConnectionResponse()
-        {
-            ConnectionResponse response = new ConnectionResponse() { PublicKey = _manager.PublicKey, Accepted = true, ConnectionId = ConnectionId };
-            _manager.SendPacket(_manager.Serializer.Serialize(response), RemoteEndpoint, ConnectionManager.ConnectionResponseId);
-        }
-
-        public void SetPeerPublicKey(AsymmetricKeyParameter key)
-        {
-            _sharedKey = _manager.ComputeSharedSecretKey(key, ConnectionId);
-            PeerPublicKey = key;
-        }
+        private void SendSealed(PacketType type, ReadOnlySpan<byte> content) =>
+            _manager.SendPacket(_cipher.Seal(type, ConnectionId, content), RemoteEndpoint);
 
         /// <summary>
         /// Set the connection state. Callable from any thread.
@@ -343,47 +377,65 @@ namespace ChaseNet2.Transport
             }
         }
 
-        internal void ReadInputStream(Stream stream)
+        /// <summary>
+        /// Network thread: handle a packet addressed to this connection.
+        /// </summary>
+        /// <returns>False when it does not come from the peer.</returns>
+        internal bool HandlePacket(byte[] packet, IPEndPoint sender)
         {
-            var key = _sharedKey;
-            if (PeerPublicKey == null || key == null)
+            var type = (PacketType)packet[0];
+            if (type == PacketType.Refusal)
             {
-                return;
-            }
-            var initializationVector = new byte[16];
-            var ivCount = stream.Read(initializationVector, 0, 16); //Read the initialization vector for the packet AES encryption
-
-            if (ivCount != 16)
-            {
-                throw new Exception("Invalid initialization vector length");
-            }
-
-            // decrypt the packet
-            using var aes = _manager.CreateAes(key, initializationVector);
-            using var cs = new CryptoStream(stream, aes.CreateDecryptor(key, initializationVector), CryptoStreamMode.Read);
-
-            // read packet preamble
-            var reader = new BinaryReader(cs);
-
-            try
-            {
-                var preamble = reader.ReadInt32();
-                if (preamble != 0x12345678)
+                if (_accepted || !Handshake.TryReadRefusal(packet, _sessionKey, _salt, out var reason))
                 {
-                    Log.Logger.Warning("Received an invalid packet preamble");
-                    return;
+                    return false;
                 }
+                Log.Logger.Warning("{EndPoint} refused the connection: {Reason}", RemoteEndpoint, reason);
+                _manager.Close(this, reason);
+                return true;
             }
-            catch (Exception e)
+
+            if (!_cipher.TryOpen(packet, out var content, out var isNewest))
             {
-                Log.Logger.Warning("Received an invalid packet ({e})", e);
-                return;
+                return false;
             }
+
+            if (_hello == null && isNewest && !sender.Equals(RemoteEndpoint))
+            {
+                Log.Logger.Information("Connection {ConnectionId} moved from {From} to {To}", ConnectionId, RemoteEndpoint, sender);
+                RemoteEndpoint = sender;
+            }
+
+            if (!_accepted)
+            {
+                _accepted = true;
+                LastReceivedPong = DateTime.UtcNow;
+                TryTransitionState(ConnectionState.Started, ConnectionState.Connected);
+                Log.Logger.Information("Connection {ConnectionID} established with {EndPoint}", ConnectionId, RemoteEndpoint);
+            }
+
+            switch (type)
+            {
+                case PacketType.Data:
+                    ReadMessages(content);
+                    break;
+                case PacketType.Goodbye:
+                    Log.Logger.Information("Connection {ConnectionId} was closed by the peer", ConnectionId);
+                    _manager.Close(this, CloseReason.ClosedByPeer);
+                    break;
+            }
+            return true;
+        }
+
+        private void ReadMessages(byte[] content)
+        {
+            using var stream = new MemoryStream(content);
+            using var reader = new BinaryReader(stream);
 
             try
             {
                 // read messages (packet is a list of messages)
-                while (true)
+                while (stream.Position < stream.Length)
                 {
                     var messageID = reader.ReadUInt64();
                     var channelID = reader.ReadUInt64();
@@ -413,10 +465,7 @@ namespace ChaseNet2.Transport
             }
             catch (EndOfStreamException)
             {
-            }
-            catch (CryptographicException e)
-            {
-                Log.Logger.Warning("Failed to decrypt packet ({e})", e.Message);
+                Log.Logger.Warning("Received a truncated message on connection {ConnectionId}", ConnectionId);
             }
         }
 
@@ -499,34 +548,28 @@ namespace ChaseNet2.Transport
         /// </summary>
         internal void Update()
         {
-            DrainPendingOutgoing();
-
             var now = DateTime.UtcNow;
             var settings = _manager.Settings;
 
-            if (_connectRequestPending)
+            if (State == ConnectionState.Started && now - _createdAt > settings.ConnectTimeout)
             {
-                _connectRequestPending = false;
-                LastConnectionAttempt = now;
-                SendConnectRequest();
+                Log.Logger.Error("{EndPoint} did not answer", RemoteEndpoint);
+                _manager.Close(this, CloseReason.NoAnswer);
+                return;
             }
 
-            if (State == ConnectionState.Started && LastConnectionAttempt.AddSeconds(3) < now)
+            if (!_accepted)
             {
-                LastConnectionAttempt = now;
-                _connectionRetryCount++;
-                if (_connectionRetryCount > 5)
+                // messages wait in _pendingOutgoing until the peer can read them
+                if (now - _lastHello > settings.ConnectRetryInterval)
                 {
-                    TryTransitionState(ConnectionState.Started, ConnectionState.Disabled);
-                    Log.Logger.Error("Failed to connect to peer");
-                    return;
+                    _lastHello = now;
+                    _manager.SendPacket(_hello!, RemoteEndpoint);
                 }
-                if (_isOutgoing)
-                {
-                    SendConnectRequest();
-                    Log.Logger.Warning("Retrying sending connection request to {0}", RemoteEndpoint);
-                }
+                return;
             }
+
+            DrainPendingOutgoing();
 
             if (LastPing + settings.PingInterval < now)
             {
@@ -631,8 +674,11 @@ namespace ChaseNet2.Transport
         /// <summary>
         /// Any thread: stop accepting messages and fail the ones not yet handed to the network thread.
         /// </summary>
-        internal void MarkClosed()
+        internal void MarkClosed(CloseReason reason)
         {
+            Interlocked.CompareExchange(ref _closeReason, (int)reason, (int)CloseReason.None);
+            SetState(ConnectionState.Disabled);
+
             List<NetworkMessage> pending;
             lock (_pendingOutgoingLock)
             {
@@ -648,11 +694,20 @@ namespace ChaseNet2.Transport
         }
 
         /// <summary>
-        /// Network thread (or after it stopped): fail everything still awaiting delivery.
+        /// Network thread (or after it stopped), once it is marked closed: tell the peer unless it knows, and fail
+        /// everything still awaiting delivery.
         /// </summary>
-        internal void FailOutstandingMessages()
+        internal void ShutDown(int goodbyes)
         {
-            MarkClosed();
+            if (CloseReason == CloseReason.ClosedHere)
+            {
+                for (int i = 0; i < goodbyes; i++)
+                {
+                    SendSealed(PacketType.Goodbye, ReadOnlySpan<byte>.Empty);
+                }
+            }
+            _cipher.Dispose();
+
             foreach (var sent in _trackedSentMessages.Values)
             {
                 if (sent.Message.State is not (MessageState.Delivered or MessageState.Failed))
@@ -688,34 +743,17 @@ namespace ChaseNet2.Transport
 
         private void SendMessages()
         {
-            var key = _sharedKey;
-            if (PeerPublicKey == null || key == null)
-            {
-                return;
-            }
-
             var settings = _manager.Settings;
-            // account for encryption padding and other overhead
-            var maxPacketSize = settings.MaximumTransmissionUnit - 128;
+            var maxPacketSize = settings.MaximumTransmissionUnit;
             int totalBytesSent = 0;
 
             while ((_outgoingPriorityMessages.Count > 0 || _outgoingNonPriorityMessages.Count > 0) && totalBytesSent < settings.MaxBytesSentPerUpdate)
             {
-                // prepare the packet
-                var iv = _manager.GenerateInitializationVector();
-
-                var ms = new MemoryStream();
-                // write the initialization vector for the packet AES encryption
-                ms.Write(iv);
-
-                using var aes = _manager.CreateAes(key, iv);
-                using var cs = new CryptoStream(ms, aes.CreateEncryptor(), CryptoStreamMode.Write, leaveOpen: true);
-                var writer = new BinaryWriter(cs);
-                // write packet preamble
-                writer.Write(0x12345678);
+                var content = new MemoryStream();
+                var writer = new BinaryWriter(content);
 
                 int messageCount = 0;
-                var currentPacketSize = 16 + 4; //initialization vector + preamble
+                var currentPacketSize = PacketCipher.Overhead;
 
                 FillPacket(_outgoingPriorityMessages, maxPacketSize, writer, ref currentPacketSize, ref messageCount, ref totalBytesSent);
                 FillPacket(_outgoingNonPriorityMessages, maxPacketSize, writer, ref currentPacketSize, ref messageCount, ref totalBytesSent);
@@ -726,13 +764,11 @@ namespace ChaseNet2.Transport
                     continue;
                 }
 
-                // flush the streams
                 writer.Flush();
-                cs.FlushFinalBlock();
 
-                Log.Debug("Sending packet with {PacketCount} messages with size of {Size}", messageCount, ms.Length);
+                Log.Debug("Sending packet with {PacketCount} messages with size of {Size}", messageCount, content.Length);
 
-                _manager.SendPacket(ms.ToArray(), RemoteEndpoint, ConnectionId);
+                SendSealed(PacketType.Data, content.GetBuffer().AsSpan(0, (int)content.Length));
             }
         }
 
